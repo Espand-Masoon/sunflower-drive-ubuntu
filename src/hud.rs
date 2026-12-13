@@ -389,13 +389,13 @@ impl HudRenderer {
 
             if w > 980.0 {
                 self.add_text(
-                    "W Drive   S Brake   A / D Steer",
+                    "W Drive   S Brake   A / D Steer   Space Drift",
                     "Nunito",
                     800,
                     14.0,
-                    w * 0.5 - 115.0,
+                    w * 0.5 - 165.0,
                     bot_y + 18.0,
-                    280.0,
+                    380.0,
                     Color::rgba(0xff, 0xfa, 0xe7, 0xd8),
                 );
             }
@@ -419,7 +419,7 @@ impl HudRenderer {
                     params: [0.0; 4],
                 });
                 let mw = 390.0_f32.min(w - 40.0);
-                let mh = 320.0;
+                let mh = 340.0;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5;
                 self.rects.push(HudRect {
@@ -430,18 +430,18 @@ impl HudRenderer {
                 });
                 self.add_text("Drive paused", "Caveat", 700, 44.0, mx + 92.0, my + 24.0, mw - 40.0, paper);
                 self.add_text(
-                    "WASD or arrows to drive\nHold brake to reverse\nF to fly or land over clear ground\nC for cruise  |  M for sound  |  R for rain",
+                    "WASD or arrows to drive\nHold brake to reverse\nSpace to drift (handbrake)\nF to fly or land over clear ground\nC for cruise  |  M for sound  |  R for rain",
                     "Nunito",
                     800,
                     14.5,
                     mx + 42.0,
-                    my + 90.0,
+                    my + 88.0,
                     mw - 84.0,
                     Color::rgba(0xff, 0xfa, 0xe7, 0xeb),
                 );
                 let btn_w = mw - 84.0;
-                self.add_pill(HudAction::Resume, [mx + 42.0, my + 196.0, btn_w, 44.0], true, "Resume (Esc / P)");
-                self.add_pill(HudAction::Restart, [mx + 42.0, my + 250.0, btn_w, 44.0], false, "Start over");
+                self.add_pill(HudAction::Resume, [mx + 42.0, my + 216.0, btn_w, 44.0], true, "Resume (Esc / P)");
+                self.add_pill(HudAction::Restart, [mx + 42.0, my + 270.0, btn_w, 44.0], false, "Start over");
             }
 
             let screen_u = [w, h, 0.0_f32, 0.0];

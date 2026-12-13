@@ -25,6 +25,8 @@ struct FrameUniforms {
 
 struct ObjectUniform {
     model: mat4x4<f32>,
+    mvp: mat4x4<f32>,
+    sun_mvp: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
@@ -35,19 +37,17 @@ struct ObjectUniform {
 @group(0) @binding(5) var env_cube: texture_cube<f32>;
 @group(0) @binding(6) var mirror_tex: texture_2d<f32>;
 
-fn compute_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {
+fn compute_shadow_clip(clip: vec4<f32>) -> f32 {
     if (u.weather2.y > 0.5) {
         return 1.0;
     }
-    let biased = world_pos + world_normal * 0.035;
-    let clip = u.sun_vp * vec4<f32>(biased, 1.0);
     let ndc = clip.xyz / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
     let texel = 1.0 / 1024.0;
-    let d = ndc.z - 0.00025;
+    let d = ndc.z - 0.00045;
     var sum = 0.0;
     sum += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-texel, -texel), d);
     sum += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(texel, -texel), d);
@@ -55,6 +55,14 @@ fn compute_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {
     sum += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(texel, texel), d);
     sum += textureSampleCompareLevel(shadow_tex, shadow_samp, uv, d);
     return sum * 0.2;
+}
+
+fn compute_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {
+    if (u.weather2.y > 0.5) {
+        return 1.0;
+    }
+    let biased = world_pos + world_normal * 0.035;
+    return compute_shadow_clip(u.sun_vp * vec4<f32>(biased, 1.0));
 }
 
 fn spot_contrib(world_pos: vec3<f32>, n: vec3<f32>, lpos: vec3<f32>, ldir: vec3<f32>, intensity: f32) -> vec3<f32> {

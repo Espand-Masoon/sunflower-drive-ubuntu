@@ -1,5 +1,12 @@
+use glyphon::{
+    fontdb, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+};
 use rayon::join;
 use std::f64::consts::PI;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static NOTO_ARABIC_TTF: &[u8] = include_bytes!("../assets/fonts/noto-sans-arabic-700.ttf");
+static NUNITO_TTF: &[u8] = include_bytes!("../assets/fonts/nunito-800.ttf");
 
 #[derive(Clone)]
 pub struct ImageRgba {
@@ -545,9 +552,9 @@ pub fn grasses() -> ImageRgba {
     }
 }
 
-pub fn iran_plate() -> ImageRgba {
-    const W: i32 = 520;
-    const H: i32 = 110;
+fn render_iran_plate(p1: &str, letter: &str, p2: &str) -> ImageRgba {
+    const W: i32 = 1040;
+    const H: i32 = 220;
     let mut data = vec![0u8; (W * H * 4) as usize];
     let fill_rect = |buf: &mut [u8], x0: i32, y0: i32, rw: i32, rh: i32, col: [f32; 3]| {
         for y in y0.max(0)..(y0 + rh).min(H) {
@@ -560,42 +567,122 @@ pub fn iran_plate() -> ImageRgba {
             }
         }
     };
-    fill_rect(&mut data, 0, 0, W, H, hex_rgb(0x18181c));
-    fill_rect(&mut data, 4, 4, W - 8, H - 8, hex_rgb(0xf4f3ee));
-    fill_rect(&mut data, 4, 4, 54, H - 8, hex_rgb(0x0d47a1));
-    fill_rect(&mut data, 10, 11, 42, 9, hex_rgb(0x239f40));
-    fill_rect(&mut data, 10, 20, 42, 9, hex_rgb(0xffffff));
-    fill_rect(&mut data, 10, 29, 42, 9, hex_rgb(0xda0000));
-    fill_rect(&mut data, 411, 4, 3, H - 8, hex_rgb(0x18181c));
 
-    // Draw crisp geometric 7-segment-style Persian/plate digits (54 province code & serial).
-    let draw_digit = |buf: &mut [u8], x: i32, y: i32, s: i32, segs: u8| {
-        let t = (s / 5).max(3);
-        let col = hex_rgb(0x141418);
-        if segs & 1 != 0 { fill_rect(buf, x, y, s, t, col); }
-        if segs & 2 != 0 { fill_rect(buf, x + s - t, y, t, s, col); }
-        if segs & 4 != 0 { fill_rect(buf, x + s - t, y + s - t, t, s, col); }
-        if segs & 8 != 0 { fill_rect(buf, x, y + 2 * s - 2 * t, s, t, col); }
-        if segs & 16 != 0 { fill_rect(buf, x, y + s - t, t, s, col); }
-        if segs & 32 != 0 { fill_rect(buf, x, y, t, s, col); }
-        if segs & 64 != 0 { fill_rect(buf, x, y + s - t, s, t, col); }
-    };
-    // 25 - B - 487 | 54
-    let map = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
-    draw_digit(&mut data, 82, 26, 28, map[2]);
-    draw_digit(&mut data, 122, 26, 28, map[5]);
-    fill_rect(&mut data, 174, 48, 36, 12, hex_rgb(0x141418));
-    draw_digit(&mut data, 232, 26, 28, map[4]);
-    draw_digit(&mut data, 274, 26, 28, map[8]);
-    draw_digit(&mut data, 316, 26, 28, map[7]);
-    draw_digit(&mut data, 430, 34, 24, map[5]);
-    draw_digit(&mut data, 466, 34, 24, map[4]);
+    // White reflective background, dark outer border, left blue IR band, and province divider.
+    fill_rect(&mut data, 0, 0, W, H, hex_rgb(0x18181c));
+    fill_rect(&mut data, 8, 8, W - 16, H - 16, hex_rgb(0xf4f3ee));
+    fill_rect(&mut data, 8, 8, 108, H - 16, hex_rgb(0x0d47a1));
+    fill_rect(&mut data, 20, 22, 84, 18, hex_rgb(0x239f40));
+    fill_rect(&mut data, 20, 40, 84, 18, hex_rgb(0xffffff));
+    fill_rect(&mut data, 20, 58, 84, 18, hex_rgb(0xda0000));
+    draw_ellipse(&mut data, W, H, 62.0, 49.0, 6.0, 6.0, 0.0, hex_rgb(0xda0000), 1.0);
+    fill_rect(&mut data, 822, 8, 5, H - 16, hex_rgb(0x18181c));
+
+    let mut db = fontdb::Database::new();
+    db.load_font_data(NOTO_ARABIC_TTF.to_vec());
+    db.load_font_data(NUNITO_TTF.to_vec());
+    let mut font_system = FontSystem::new_with_locale_and_db("fa-IR".to_string(), db);
+    let mut swash_cache = SwashCache::new();
+
+    let mut draw_text =
+        |text: &str, family: &str, weight: Weight, size_px: f32, cx: i32, cy: i32, col: [f32; 3]| {
+            let mut buf = Buffer::new(&mut font_system, Metrics::new(size_px, size_px * 1.25));
+            buf.set_size(&mut font_system, Some(W as f32), Some(H as f32));
+            buf.set_text(
+                &mut font_system,
+                text,
+                Attrs::new().family(Family::Name(family)).weight(weight),
+                Shaping::Advanced,
+            );
+            buf.shape_until_scroll(&mut font_system, false);
+
+            let mut pixels: Vec<(i32, i32, u8)> = Vec::new();
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            buf.draw(
+                &mut font_system,
+                &mut swash_cache,
+                Color::rgb(255, 255, 255),
+                |x, y, _w, _h, c| {
+                    let a = c.a();
+                    if a > 12 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                    if a > 0 {
+                        pixels.push((x, y, a));
+                    }
+                },
+            );
+            if min_x > max_x {
+                return;
+            }
+            let dx = cx - (min_x + max_x) / 2;
+            let dy = cy - (min_y + max_y) / 2;
+            for (x, y, a) in pixels {
+                let px = x + dx;
+                let py = y + dy;
+                if px < 0 || py < 0 || px >= W || py >= H {
+                    continue;
+                }
+                let idx = ((py * W + px) * 4) as usize;
+                let af = a as f32 / 255.0;
+                for c in 0..3 {
+                    let dst = data[idx + c] as f32;
+                    data[idx + c] =
+                        (dst * (1.0 - af) + col[c] * af).round().clamp(0.0, 255.0) as u8;
+                }
+                data[idx + 3] = 255;
+            }
+        };
+
+    let white = hex_rgb(0xffffff);
+    let ink = hex_rgb(0x121216);
+    draw_text("I.R.", "Nunito ExtraBold", Weight::EXTRA_BOLD, 28.0, 62, 126, white);
+    draw_text("IRAN", "Nunito ExtraBold", Weight::EXTRA_BOLD, 24.0, 62, 166, white);
+
+    // Main serial left-to-right: 2 Persian digits + Persian letter + 3 Persian digits
+    draw_text(p1, "Noto Sans Arabic", Weight::BOLD, 128.0, 224, 114, ink);
+    draw_text(letter, "Noto Sans Arabic", Weight::BOLD, 116.0, 396, 114, ink);
+    draw_text(p2, "Noto Sans Arabic", Weight::BOLD, 128.0, 632, 114, ink);
+
+    // Right province box: ایران above ۵۴
+    draw_text("ایران", "Noto Sans Arabic", Weight::BOLD, 48.0, 930, 50, ink);
+    draw_text("۵۴", "Noto Sans Arabic", Weight::BOLD, 118.0, 930, 148, ink);
 
     ImageRgba {
         width: W as u32,
         height: H as u32,
         data,
     }
+}
+
+pub fn iran_plate() -> ImageRgba {
+    const FA_DIGITS: [char; 10] = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+    const LETTERS: [&str; 13] = [
+        "ب", "ج", "د", "س", "ص", "ط", "ق", "ل", "م", "ن", "و", "ه", "ی",
+    ];
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
+        .unwrap_or(1354);
+    let mut rng = Rng((nanos % 2147483645).max(1));
+    let rand_fa = |r: &mut Rng, len: usize| -> String {
+        (0..len)
+            .map(|_| {
+                let d = 1 + ((r.f() * 9.0) as usize).min(8);
+                FA_DIGITS[d]
+            })
+            .collect()
+    };
+    let p1 = rand_fa(&mut rng, 2);
+    let letter = LETTERS[((rng.f() * LETTERS.len() as f64) as usize).min(LETTERS.len() - 1)];
+    let p2 = rand_fa(&mut rng, 3);
+    render_iran_plate(&p1, letter, &p2)
 }
 
 pub fn paint_all_parallel() -> PaintedAssets {
@@ -610,5 +697,46 @@ pub fn paint_all_parallel() -> PaintedAssets {
         grasses: grass,
         storm_noise: noise,
         plate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iran_plate_renders_persian_glyphs_and_54() {
+        let img = render_iran_plate("۲۵", "ب", "۴۸۷");
+        assert_eq!((img.width, img.height), (1040, 220));
+        let dark_pixels = |x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+            let mut count = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * img.width + x) * 4) as usize;
+                    if img.data[i] < 60 && img.data[i + 1] < 60 && img.data[i + 2] < 60 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let white_pixels = |x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+            let mut count = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * img.width + x) * 4) as usize;
+                    if img.data[i] > 220 && img.data[i + 1] > 220 && img.data[i + 2] > 220 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        assert!(white_pixels(18, 108, 100, 195) > 250, "missing I.R. IRAN text");
+        assert!(dark_pixels(135, 315, 30, 190) > 1500, "missing 2 Persian digits");
+        assert!(dark_pixels(330, 465, 30, 190) > 500, "missing Persian letter");
+        assert!(dark_pixels(500, 770, 30, 190) > 2000, "missing 3 Persian digits");
+        assert!(dark_pixels(840, 1020, 16, 86) > 500, "missing ایران header");
+        assert!(dark_pixels(840, 1020, 88, 204) > 1500, "missing ۵۴ province code");
     }
 }

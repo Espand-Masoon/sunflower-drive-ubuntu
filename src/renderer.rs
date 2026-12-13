@@ -8,9 +8,10 @@ use crate::farm::{
 use crate::flower::{build_flower_geometry, FlowerVertex};
 use crate::paint::{paint_all_parallel, ImageRgba};
 use crate::rain::{RainSystem, RAIN_TOTAL};
+use crate::smoke::{SmokeInstance, SmokeSystem, MAX_SMOKE};
 use crate::world::height;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{DMat4, DVec3, Mat4, Vec2, Vec3, Vec4};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -45,6 +46,14 @@ pub struct FrameUniforms {
     pub lamp1_dir: [f32; 4],
     pub screen_info: [f32; 4],
     pub pixel_size: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ObjectUniform {
+    model: [[f32; 4]; 4],
+    mvp: [[f32; 4]; 4],
+    sun_mvp: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -348,6 +357,7 @@ pub struct Renderer {
     cypress_1x: wgpu::RenderPipeline,
     cypress_shadow: wgpu::RenderPipeline,
     rain_msaa: wgpu::RenderPipeline,
+    smoke_msaa: wgpu::RenderPipeline,
     glow_pipe: wgpu::RenderPipeline,
     finish_pipe: wgpu::RenderPipeline,
 
@@ -387,6 +397,8 @@ pub struct Renderer {
     rain_quad_vb: wgpu::Buffer,
     rain_quad_ib: wgpu::Buffer,
     rain_anchor_buf: wgpu::Buffer,
+    smoke_inst_buf: wgpu::Buffer,
+    smoke_inst_count: u32,
 
     tiles: HashMap<(i32, i32), TileGpu>,
     next_probe_time: f32,
@@ -748,7 +760,9 @@ impl Renderer {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(64),
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<ObjectUniform>() as u64,
+                    ),
                 },
                 count: None,
             }],
@@ -825,7 +839,9 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(64) as u64;
+        let obj_size = std::mem::size_of::<ObjectUniform>() as u64;
+        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(1) as u64;
+        let align = obj_size.div_ceil(min_align) * min_align;
         let max_obj_slots = 64usize;
         let obj_ub = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("obj_ub"),
@@ -841,7 +857,7 @@ impl Renderer {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &obj_ub,
                     offset: 0,
-                    size: wgpu::BufferSize::new(64),
+                    size: wgpu::BufferSize::new(obj_size),
                 }),
             }],
         });
@@ -982,6 +998,12 @@ impl Renderer {
             label: Some("rain_wgsl"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/rain.wgsl")).into(),
+            ),
+        });
+        let smoke_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("smoke_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/smoke.wgsl")).into(),
             ),
         });
         let glow_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1499,7 +1521,26 @@ impl Renderer {
             &rain_sm,
             "vs_main",
             "fs_main",
-            &[rain_corner_vbl, rain_anchor_vbl],
+            &[rain_corner_vbl.clone(), rain_anchor_vbl],
+            None,
+            false,
+            wgpu::CompareFunction::Less,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            1,
+            HDR_FORMAT,
+        );
+        let smoke_inst_vbl = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SmokeInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4],
+        };
+        let smoke_msaa = make_color_pipe(
+            "smoke_msaa",
+            &pl_global,
+            &smoke_sm,
+            "vs_main",
+            "fs_main",
+            &[rain_corner_vbl, smoke_inst_vbl],
             None,
             false,
             wgpu::CompareFunction::Less,
@@ -1731,6 +1772,12 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let smoke_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smoke_inst"),
+            size: (MAX_SMOKE * std::mem::size_of::<SmokeInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Self {
             device,
@@ -1791,6 +1838,7 @@ impl Renderer {
             cypress_1x,
             cypress_shadow,
             rain_msaa,
+            smoke_msaa,
             glow_pipe,
             finish_pipe,
             car_body_mesh,
@@ -1827,6 +1875,8 @@ impl Renderer {
             rain_quad_vb,
             rain_quad_ib,
             rain_anchor_buf,
+            smoke_inst_buf,
+            smoke_inst_count: 0,
             tiles: HashMap::new(),
             next_probe_time: 0.0,
         }
@@ -2093,6 +2143,17 @@ impl Renderer {
         self.queue.write_buffer(&self.rain_u_buf, 0, bytemuck::bytes_of(&ru));
     }
 
+    pub fn sync_smoke(&mut self, smoke: &SmokeSystem) {
+        self.smoke_inst_count = smoke.gpu_instances.len() as u32;
+        if !smoke.gpu_instances.is_empty() {
+            self.queue.write_buffer(
+                &self.smoke_inst_buf,
+                0,
+                bytemuck::cast_slice(&smoke.gpu_instances),
+            );
+        }
+    }
+
     pub fn reset_probe(&mut self) {
         self.next_probe_time = 0.0;
     }
@@ -2102,12 +2163,12 @@ impl Renderer {
         &mut self,
         car_state: &CarState,
         car_model: &CarModel,
-        car_world: Mat4,
-        cam_pos: Vec3,
-        cam_view: Mat4,
-        cam_proj: Mat4,
-        sun_target: Vec3,
-        sun_pos: Vec3,
+        car_world_d: DMat4,
+        cam_pos_d: DVec3,
+        cam_view_d: DMat4,
+        cam_proj_d: DMat4,
+        sun_target_d: DVec3,
+        sun_pos_d: DVec3,
         yaw: f32,
         rain_val: f32,
         elapsed: f32,
@@ -2122,12 +2183,43 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Upload object transforms (slot 0 = identity, slot 1 = car body, 2..6 = wheels, 6+ = rotors)
-        let mut obj_slots: Vec<Mat4> = Vec::with_capacity(self.max_obj_slots);
-        obj_slots.push(Mat4::IDENTITY);
-        obj_slots.push(car_model.body_matrix(car_world));
+        let cam_pos = cam_pos_d.as_vec3();
+        let cam_view = cam_view_d.as_mat4();
+        let cam_proj = cam_proj_d.as_mat4();
+        let cam_vp_d = cam_proj_d * cam_view_d;
+
+        // Lighting & weather colors matching main.js
+        let fog_col = srgb_hex_vec4(0x729fc2).lerp(srgb_hex_vec4(0x81949e), rain_val);
+        let amb_sky = srgb_hex_vec4(0x94baff).lerp(srgb_hex_vec4(0xb4cdee), rain_val);
+        let amb_gnd = srgb_hex_vec4(0x66649d).lerp(srgb_hex_vec4(0x695851), rain_val);
+        let sun_col = srgb_hex_vec4(0xffe4ae);
+        let sun_int = 2.15 + 0.55 * rain_val;
+        let sun_dir = (sun_pos_d - sun_target_d).normalize().as_vec3();
+
+        let lamp0_pos_d = car_world_d.transform_point3(DVec3::new(-0.56, 0.678, -2.06));
+        let lamp0_pos = lamp0_pos_d.as_vec3();
+        let lamp0_dir = (car_world_d.transform_point3(DVec3::new(-1.35, -0.4, -10.0))
+            - lamp0_pos_d)
+            .normalize()
+            .as_vec3();
+        let lamp1_pos_d = car_world_d.transform_point3(DVec3::new(0.56, 0.678, -2.06));
+        let lamp1_pos = lamp1_pos_d.as_vec3();
+        let lamp1_dir = (car_world_d.transform_point3(DVec3::new(1.35, -0.4, -10.0))
+            - lamp1_pos_d)
+            .normalize()
+            .as_vec3();
+
+        let sun_view_d = DMat4::look_at_rh(sun_pos_d, sun_target_d, DVec3::Y);
+        let sun_proj_d = DMat4::orthographic_rh(-22.0, 22.0, -22.0, 22.0, 1.0, 100.0);
+        let sun_vp_d = sun_proj_d * sun_view_d;
+        let sun_vp = sun_vp_d.as_mat4();
+
+        // Upload object transforms in f64-premultiplied form (slot 0 = identity, slot 1 = car body, 2..6 = wheels, 6+ = rotors)
+        let mut obj_slots: Vec<DMat4> = Vec::with_capacity(self.max_obj_slots);
+        obj_slots.push(DMat4::IDENTITY);
+        obj_slots.push(car_model.body_matrix_d(car_world_d));
         for w in 0..4 {
-            obj_slots.push(car_model.wheel_matrix(car_world, w));
+            obj_slots.push(car_model.wheel_matrix_d(car_world_d, w));
         }
         let mut rotor_draws: Vec<((i32, i32), u32)> = Vec::new();
         let tile_keys: Vec<(i32, i32)> = self.tiles.keys().copied().collect();
@@ -2137,7 +2229,8 @@ impl Renderer {
                     if obj_slots.len() < self.max_obj_slots {
                         let slot = obj_slots.len() as u32;
                         obj_slots.push(
-                            Mat4::from_translation(pos) * Mat4::from_rotation_z(0.56 - elapsed * 0.43),
+                            DMat4::from_translation(pos.as_dvec3())
+                                * DMat4::from_rotation_z((0.56 - elapsed * 0.43) as f64),
                         );
                         rotor_draws.push((key, slot));
                     }
@@ -2145,29 +2238,17 @@ impl Renderer {
             }
         }
         let used_bytes = obj_slots.len() * self.obj_stride as usize;
-        for (i, m) in obj_slots.iter().enumerate() {
+        let obj_bytes = std::mem::size_of::<ObjectUniform>();
+        for (i, m_d) in obj_slots.iter().enumerate() {
             let off = i * self.obj_stride as usize;
-            let cols = m.to_cols_array_2d();
-            self.obj_scratch[off..off + 64].copy_from_slice(bytemuck::bytes_of(&cols));
+            let obj_u = ObjectUniform {
+                model: m_d.as_mat4().to_cols_array_2d(),
+                mvp: (cam_vp_d * *m_d).as_mat4().to_cols_array_2d(),
+                sun_mvp: (sun_vp_d * *m_d).as_mat4().to_cols_array_2d(),
+            };
+            self.obj_scratch[off..off + obj_bytes].copy_from_slice(bytemuck::bytes_of(&obj_u));
         }
         self.queue.write_buffer(&self.obj_ub, 0, &self.obj_scratch[..used_bytes]);
-
-        // Lighting & weather colors matching main.js
-        let fog_col = srgb_hex_vec4(0x729fc2).lerp(srgb_hex_vec4(0x81949e), rain_val);
-        let amb_sky = srgb_hex_vec4(0x94baff).lerp(srgb_hex_vec4(0xb4cdee), rain_val);
-        let amb_gnd = srgb_hex_vec4(0x66649d).lerp(srgb_hex_vec4(0x695851), rain_val);
-        let sun_col = srgb_hex_vec4(0xffe4ae);
-        let sun_int = 2.15 + 0.55 * rain_val;
-        let sun_dir = (sun_pos - sun_target).normalize();
-
-        let lamp0_pos = car_world.transform_point3(Vec3::new(-0.56, 0.678, -2.06));
-        let lamp0_dir = (car_world.transform_point3(Vec3::new(-1.35, -0.4, -10.0)) - lamp0_pos).normalize();
-        let lamp1_pos = car_world.transform_point3(Vec3::new(0.56, 0.678, -2.06));
-        let lamp1_dir = (car_world.transform_point3(Vec3::new(1.35, -0.4, -10.0)) - lamp1_pos).normalize();
-
-        let sun_view = Mat4::look_at_rh(sun_pos, sun_target, Vec3::Y);
-        let sun_proj = Mat4::orthographic_rh(-22.0, 22.0, -22.0, 22.0, 1.0, 100.0);
-        let sun_vp = sun_proj * sun_view;
 
         // Compute screen-space sun direction for god-rays
         let dir_view = (cam_view * Vec4::from((sun_dir, 0.0))).truncate();
@@ -2185,31 +2266,28 @@ impl Renderer {
         let mut mirror_vp = Mat4::IDENTITY;
         let mut mirror_view = Mat4::IDENTITY;
         if rain_val > 0.001 {
-            let origin = car_world.transform_point3(Vec3::ZERO);
-            let ground = Vec3::new(
-                origin.x,
-                height(origin.x as f64, -origin.z as f64) as f32,
-                origin.z,
-            );
-            let mut normal = Vec3::Y;
+            let origin = car_world_d.transform_point3(DVec3::ZERO);
+            let ground = DVec3::new(origin.x, height(origin.x, -origin.z), origin.z);
+            let mut normal = DVec3::Y;
             if (contact - 1.0).abs() < 1e-4 {
-                normal = car_world.transform_vector3(Vec3::Y).normalize();
+                normal = car_world_d.transform_vector3(DVec3::Y).normalize();
             }
-            let reflect_pt = |p: Vec3| p - 2.0 * (p - ground).dot(normal) * normal;
-            let reflect_dir = |d: Vec3| d - 2.0 * d.dot(normal) * normal;
-            let refl_pos = reflect_pt(cam_pos);
-            let cam_inv = cam_view.inverse();
-            let cam_up = cam_inv.transform_vector3(Vec3::Y);
-            let cam_fwd = cam_inv.transform_vector3(Vec3::NEG_Z);
+            let reflect_pt = |p: DVec3| p - 2.0 * (p - ground).dot(normal) * normal;
+            let reflect_dir = |d: DVec3| d - 2.0 * d.dot(normal) * normal;
+            let refl_pos = reflect_pt(cam_pos_d);
+            let cam_inv_d = cam_view_d.inverse();
+            let cam_up = cam_inv_d.transform_vector3(DVec3::Y);
+            let cam_fwd = cam_inv_d.transform_vector3(DVec3::NEG_Z);
             let refl_up = reflect_dir(cam_up).normalize();
             let refl_fwd = reflect_dir(cam_fwd).normalize();
-            mirror_view = Mat4::look_at_rh(refl_pos, refl_pos + refl_fwd, refl_up);
-            mirror_vp = cam_proj * mirror_view;
+            let mirror_view_d = DMat4::look_at_rh(refl_pos, refl_pos + refl_fwd, refl_up);
+            mirror_view = mirror_view_d.as_mat4();
+            mirror_vp = (cam_proj_d * mirror_view_d).as_mat4();
         }
 
         let (sin_a, cos_a) = (car_state.angle as f32).sin_cos();
         let base_uniform = FrameUniforms {
-            view_proj: (cam_proj * cam_view).to_cols_array_2d(),
+            view_proj: cam_vp_d.as_mat4().to_cols_array_2d(),
             view: cam_view.to_cols_array_2d(),
             proj: cam_proj.to_cols_array_2d(),
             inv_view: cam_view.inverse().to_cols_array_2d(),
@@ -2251,7 +2329,9 @@ impl Renderer {
         // 1. Dynamic Cubemap Probe Pass (amortized every 0.24s)
         if elapsed >= self.next_probe_time {
             self.next_probe_time = elapsed + 0.24;
-            let probe_origin = car_world.transform_point3(Vec3::ZERO) + Vec3::new(0.0, 1.4, 0.0);
+            let probe_origin = (car_world_d.transform_point3(DVec3::ZERO)
+                + DVec3::new(0.0, 1.4, 0.0))
+            .as_vec3();
             let cube_proj = Mat4::perspective_rh(PI * 0.5, 1.0, 0.2, 500.0);
             let dirs = [
                 (Vec3::X, Vec3::NEG_Y),
@@ -2610,6 +2690,15 @@ impl Renderer {
             rp.set_pipeline(&self.sky_msaa);
             rp.set_bind_group(1, &self.sky_bg, &[]);
             rp.draw(0..3, 0..1);
+
+            // Drift dust / smoke puffs
+            if self.smoke_inst_count > 0 {
+                rp.set_pipeline(&self.smoke_msaa);
+                rp.set_vertex_buffer(0, self.rain_quad_vb.slice(..));
+                rp.set_vertex_buffer(1, self.smoke_inst_buf.slice(..));
+                rp.set_index_buffer(self.rain_quad_ib.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..6, 0, 0..self.smoke_inst_count);
+            }
 
             // Translucent headlight lenses
             rp.set_pipeline(&self.lens_msaa);

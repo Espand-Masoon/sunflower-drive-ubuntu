@@ -4,7 +4,7 @@ use crate::geo::{
     sphere_mesh, torus_mesh, MeshData,
 };
 use bytemuck::{Pod, Zeroable};
-use glam::{EulerRot, Mat4, Vec2, Vec3};
+use glam::{DMat4, EulerRot, Vec2, Vec3};
 use std::f32::consts::PI;
 
 #[repr(C)]
@@ -90,6 +90,7 @@ impl CarModel {
 
         let motion = (speed.abs() / 10.0).min(1.0);
         let tan_steer = steer.tan();
+        let locked_rear = car.handbrake && car.altitude == 0.0;
         for i in 0..4 {
             let p = self.wheel_positions[i];
             let angle = if p.z < 0.0 {
@@ -97,14 +98,21 @@ impl CarModel {
             } else {
                 0.0
             };
-            let travel = (speed - yaw * p.x) * dt / angle.cos().max(0.01);
-            self.wheel_spin[i] -= travel / WHEEL_Y;
+            if !(locked_rear && p.z > 0.0) {
+                let travel = (speed - yaw * p.x) * dt / angle.cos().max(0.01);
+                self.wheel_spin[i] -= travel / WHEEL_Y;
+            }
             self.wheel_steer[i] = -angle;
         }
         let bounce =
             motion * (0.006 + 0.021 * grass) * ((distance * 1.72).sin() + 0.4 * (distance * 3.13).sin());
         self.body_y = damp(self.body_y, bounce, 24.0, dt);
-        self.body_rot_z = damp(self.body_rot_z, speed * yaw * 0.006, 7.0, dt);
+        self.body_rot_z = damp(
+            self.body_rot_z,
+            speed * yaw * 0.006 - car.side as f32 * 0.0035,
+            7.0,
+            dt,
+        );
         self.body_rot_x = damp(self.body_rot_x, acceleration * 0.004, 9.0, dt);
 
         self.lamp_emissive = if car.braking { 6.5 } else { 0.16 + 1.85 * rain };
@@ -112,16 +120,27 @@ impl CarModel {
         self.headlight_emissive = 4.0 * rain;
     }
 
-    pub fn body_matrix(&self, car_world: Mat4) -> Mat4 {
+    pub fn body_matrix_d(&self, car_world: DMat4) -> DMat4 {
         car_world
-            * Mat4::from_translation(Vec3::new(0.0, self.body_y, 0.0))
-            * Mat4::from_euler(EulerRot::YXZ, 0.0, self.body_rot_x, self.body_rot_z)
+            * DMat4::from_translation(glam::DVec3::new(0.0, self.body_y as f64, 0.0))
+            * DMat4::from_euler(
+                EulerRot::YXZ,
+                0.0,
+                self.body_rot_x as f64,
+                self.body_rot_z as f64,
+            )
     }
 
-    pub fn wheel_matrix(&self, car_world: Mat4, idx: usize) -> Mat4 {
+    pub fn wheel_matrix_d(&self, car_world: DMat4, idx: usize) -> DMat4 {
+        let p = self.wheel_positions[idx];
         car_world
-            * Mat4::from_translation(self.wheel_positions[idx])
-            * Mat4::from_euler(EulerRot::YXZ, self.wheel_steer[idx], self.wheel_spin[idx], 0.0)
+            * DMat4::from_translation(glam::DVec3::new(p.x as f64, p.y as f64, p.z as f64))
+            * DMat4::from_euler(
+                EulerRot::YXZ,
+                self.wheel_steer[idx] as f64,
+                self.wheel_spin[idx] as f64,
+                0.0,
+            )
     }
 }
 
@@ -920,18 +939,18 @@ pub fn build_car_geometry() -> CarGeometry {
         tl_box!(0.154, 0.050, 0.052, 0xb50c06, tl_x, 0.715, tl_z + 0.014, MAT_LAMP);
     }
 
-    // Front & Rear License Plate quads
+    // Front & Rear License Plate quads (5mm proud of backing boxes to prevent Z-fighting)
     let plate_vertices = vec![
         // Rear plate (+Z)
-        PlateVertex { pos: [-0.2525, 0.647, 2.139], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0] },
-        PlateVertex { pos: [0.2525, 0.647, 2.139], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0] },
-        PlateVertex { pos: [0.2525, 0.753, 2.139], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0] },
-        PlateVertex { pos: [-0.2525, 0.753, 2.139], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0] },
+        PlateVertex { pos: [-0.2525, 0.647, 2.143], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0] },
+        PlateVertex { pos: [0.2525, 0.647, 2.143], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0] },
+        PlateVertex { pos: [0.2525, 0.753, 2.143], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0] },
+        PlateVertex { pos: [-0.2525, 0.753, 2.143], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0] },
         // Front plate (-Z)
-        PlateVertex { pos: [0.2475, 0.363, -2.148], normal: [0.0, 0.0, -1.0], uv: [0.0, 1.0] },
-        PlateVertex { pos: [-0.2475, 0.363, -2.148], normal: [0.0, 0.0, -1.0], uv: [1.0, 1.0] },
-        PlateVertex { pos: [-0.2475, 0.467, -2.148], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.0] },
-        PlateVertex { pos: [0.2475, 0.467, -2.148], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.0] },
+        PlateVertex { pos: [0.2475, 0.363, -2.152], normal: [0.0, 0.0, -1.0], uv: [0.0, 1.0] },
+        PlateVertex { pos: [-0.2475, 0.363, -2.152], normal: [0.0, 0.0, -1.0], uv: [1.0, 1.0] },
+        PlateVertex { pos: [-0.2475, 0.467, -2.152], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.0] },
+        PlateVertex { pos: [0.2475, 0.467, -2.152], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.0] },
     ];
     let plate_indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
 
@@ -1010,7 +1029,7 @@ pub fn build_car_geometry() -> CarGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drive::{drive, start};
+    use crate::drive::{drive, drive_with_handbrake, start};
 
     #[test]
     fn steering_and_suspension_animate() {
@@ -1026,5 +1045,57 @@ mod tests {
         assert!(model.wheel_steer[0] < 0.0 && model.wheel_steer[2] < 0.0);
         assert_eq!(model.wheel_steer[1], 0.0);
         assert_eq!(model.wheel_steer[3], 0.0);
+    }
+
+    #[test]
+    fn handbrake_locks_rear_wheels_only() {
+        let geo = build_car_geometry();
+        let mut model = CarModel::new(geo.wheel_positions);
+        let mut car = start();
+        car.speed = 20.0;
+        drive_with_handbrake(&mut car, 1.0 / 60.0, true, false, 1.0, true, &[]);
+        model.update(1.0 / 60.0, &car, 0.0);
+        let rear_before = (model.wheel_spin[1], model.wheel_spin[3]);
+        let front_before = (model.wheel_spin[0], model.wheel_spin[2]);
+
+        for _ in 0..15 {
+            drive_with_handbrake(&mut car, 1.0 / 60.0, true, false, 1.0, true, &[]);
+            model.update(1.0 / 60.0, &car, 0.0);
+        }
+        assert_eq!(model.wheel_spin[1], rear_before.0);
+        assert_eq!(model.wheel_spin[3], rear_before.1);
+        assert_ne!(model.wheel_spin[0], front_before.0);
+        assert_ne!(model.wheel_spin[2], front_before.1);
+    }
+
+    #[test]
+    fn far_world_mvp_and_plate_clearance() {
+        use glam::{DVec3, Vec4};
+
+        let geo = build_car_geometry();
+        let rear_z = geo
+            .plate_vertices
+            .iter()
+            .filter(|v| v.pos[2] > 0.0)
+            .map(|v| v.pos[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(rear_z >= 2.142, "rear plate Z too close to backing: {rear_z}");
+
+        let model = CarModel::new(geo.wheel_positions);
+        let proj = DMat4::perspective_rh(55.0_f64.to_radians(), 16.0 / 9.0, 0.1, 500.0);
+        let eval_clip = |origin: DVec3| {
+            let car_w = DMat4::from_translation(origin);
+            let cam_w = DMat4::from_translation(origin + DVec3::new(0.0, 2.5, 7.5));
+            let mvp = (proj * cam_w.inverse() * model.body_matrix_d(car_w)).as_mat4();
+            mvp * Vec4::new(0.0, 0.44, rear_z, 1.0)
+        };
+        let near = eval_clip(DVec3::ZERO);
+        let far = eval_clip(DVec3::new(12_000.0, 50.0, -12_000.0));
+        let ndc_near = near.truncate() / near.w;
+        let ndc_far = far.truncate() / far.w;
+        assert!(
+            (ndc_near - ndc_far).length() < 1e-4,
+            "far NDC drifted: {ndc_near:?} vs {ndc_far:?}"
+        );
     }
 }

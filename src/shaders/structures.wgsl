@@ -22,14 +22,13 @@ fn vs_main(in: VsIn) -> VsOut {
     out.world_normal = normalize((obj.model * vec4<f32>(in.normal, 0.0)).xyz);
     out.color = in.color;
     out.surface = in.pos;
-    out.clip_pos = u.view_proj * wp;
+    out.clip_pos = select(obj.mvp * vec4<f32>(in.pos, 1.0), u.view_proj * wp, u.weather2.y > 0.5);
     return out;
 }
 
 @vertex
 fn vs_shadow(in: VsIn) -> @builtin(position) vec4<f32> {
-    let wp = obj.model * vec4<f32>(in.pos, 1.0);
-    return u.sun_vp * wp;
+    return obj.sun_mvp * vec4<f32>(in.pos, 1.0);
 }
 
 fn fleck(p: vec2<f32>) -> f32 {

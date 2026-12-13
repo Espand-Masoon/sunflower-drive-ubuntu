@@ -7,18 +7,20 @@ mod hud;
 mod paint;
 mod rain;
 mod renderer;
+mod smoke;
 mod sound;
 mod world;
 
 use crate::car::{build_car_geometry, CarModel};
-use crate::drive::{drive, start, CarState};
+use crate::drive::{drive_with_handbrake, start, CarState};
 use crate::farm::FarmCpu;
 use crate::hud::{HudAction, HudRenderer, HudState};
 use crate::rain::RainSystem;
 use crate::renderer::Renderer;
+use crate::smoke::SmokeSystem;
 use crate::sound::SoundEngine;
 use crate::world::height;
-use glam::{EulerRot, Mat4, Vec3};
+use glam::{DMat4, DVec3, EulerRot};
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -51,6 +53,7 @@ struct App {
     car_model: CarModel,
     farm: FarmCpu,
     rain_sys: RainSystem,
+    smoke_sys: SmokeSystem,
 
     keys: HashSet<KeyCode>,
     cursor_pos: (f32, f32),
@@ -90,6 +93,7 @@ impl App {
             car_model,
             farm: FarmCpu::new(),
             rain_sys: RainSystem::new(),
+            smoke_sys: SmokeSystem::new(),
             keys: HashSet::new(),
             cursor_pos: (0.0, 0.0),
             rain_on: bench_mode && bench_rain,
@@ -128,6 +132,7 @@ impl App {
         self.lift = 0.0;
         self.flight_ground = 0.0;
         self.farm.reset();
+        self.smoke_sys.clear();
         let near_dirty = self.farm.update(0.0, 0.0, self.elapsed);
         if let Some(r) = &mut self.renderer {
             r.sync_farm(&self.farm, near_dirty);
@@ -178,13 +183,15 @@ impl App {
             let left =
                 self.keys.contains(&KeyCode::KeyA) || self.keys.contains(&KeyCode::ArrowLeft);
             let turn = (right as i32 - left as i32) as f64;
+            let handbrake = self.keys.contains(&KeyCode::Space);
 
-            drive(
+            drive_with_handbrake(
                 &mut self.car_state,
                 dt as f64,
                 gas,
                 brake,
                 turn,
+                handbrake,
                 &self.farm.obstacles,
             );
         }
@@ -204,9 +211,6 @@ impl App {
                 ground
             };
         }
-        let y = ground
-            + self.car_state.altitude as f32
-            + air * (self.flight_ground - ground).clamp(-1.0, 1.0);
         let contact = 1.0 - smoothstep(0.0, 2.0, self.car_state.altitude as f32);
 
         let grade = ((height((x + sin_a) as f64, (s + cos_a) as f64)
@@ -229,12 +233,23 @@ impl App {
                 dt,
             );
             self.car_model.update(dt, &self.car_state, self.rain_val);
-            let slip = (self.car_state.side as f32).atan2((self.car_state.speed as f32).max(10.0));
+            let slip = (self.car_state.side as f32).atan2((self.car_state.speed as f32).max(7.5));
             self.yaw = damp(self.yaw, angle + slip, 7.0, dt);
         }
 
-        let car_world = Mat4::from_translation(Vec3::new(x, y, -s))
-            * Mat4::from_euler(EulerRot::YXZ, -angle, self.slope.atan(), self.roll.atan());
+        let x_d = self.car_state.x;
+        let s_d = self.car_state.s;
+        let ground_d = height(x_d, s_d);
+        let y_d = ground_d
+            + self.car_state.altitude
+            + (air as f64) * (self.flight_ground as f64 - ground_d).clamp(-1.0, 1.0);
+        let car_world_d = DMat4::from_translation(DVec3::new(x_d, y_d, -s_d))
+            * DMat4::from_euler(
+                EulerRot::YXZ,
+                -self.car_state.angle,
+                self.slope.atan() as f64,
+                self.roll.atan() as f64,
+            );
 
         let near_dirty = self.farm.update(x, s, self.elapsed);
 
@@ -272,21 +287,30 @@ impl App {
                 - height((x - dx * 4.0) as f64, (s - ds * 4.0) as f64))
                 / 8.0) as f32;
 
-        let cam_pos = Vec3::new(x - dx * range, y + rise - climb * range, -s + ds * range);
-        let cam_rot = Mat4::from_euler(
+        let cam_pos_d = DVec3::new(
+            x_d - (dx * range) as f64,
+            y_d + (rise - climb * range) as f64,
+            -s_d + (ds * range) as f64,
+        );
+        let cam_pos = cam_pos_d.as_vec3();
+        let cam_rot_d = DMat4::from_euler(
             EulerRot::YXZ,
-            -self.yaw,
-            -(rise - climb * range - 0.85).atan2(range) + 0.115 * (1.0 - self.lift),
+            -(self.yaw as f64),
+            (-(rise - climb * range - 0.85).atan2(range) + 0.115 * (1.0 - self.lift)) as f64,
             0.0,
         );
-        let cam_world = Mat4::from_translation(cam_pos) * cam_rot;
-        let cam_view = cam_world.inverse();
-        let cam_proj = Mat4::perspective_rh(fov_deg.to_radians(), aspect, 0.1, 500.0);
+        let cam_world_d = DMat4::from_translation(cam_pos_d) * cam_rot_d;
+        let cam_view_d = cam_world_d.inverse();
+        let cam_proj_d = DMat4::perspective_rh(fov_deg.to_radians() as f64, aspect as f64, 0.1, 500.0);
 
-        let sun_target = Vec3::new(x + dx * 7.0, y, -s - ds * 7.0);
-        let sun_pos = Vec3::new(sun_target.x + 18.4, y + 10.6, sun_target.z - 40.0);
+        let sun_target_d = DVec3::new(x_d + (dx * 7.0) as f64, y_d, -s_d - (ds * 7.0) as f64);
+        let sun_pos_d = DVec3::new(sun_target_d.x + 18.4, y_d + 10.6, sun_target_d.z - 40.0);
 
         let rain_active = self.rain_sys.update(cam_pos, &self.car_state, self.rain_val);
+        if !self.paused {
+            self.smoke_sys
+                .update(dt, &self.car_state, car_world_d.as_mat4(), self.rain_val);
+        }
 
         if let Some(sound) = &self.sound {
             sound.shared.update(
@@ -294,6 +318,9 @@ impl App {
                 self.car_state.acceleration as f32,
                 self.rain_val,
                 self.elapsed,
+                self.car_state.side.abs() as f32,
+                self.car_state.grass as f32,
+                self.car_state.drifting,
                 self.sound_on && !self.paused,
             );
         }
@@ -303,6 +330,7 @@ impl App {
             if rain_active {
                 renderer.sync_rain(&mut self.rain_sys);
             }
+            renderer.sync_smoke(&self.smoke_sys);
             let hud_state = HudState {
                 speed_kmh: (self.car_state.speed.abs() * 3.6).round() as i32,
                 distance_km: (self.car_state.distance / 1000.0) as f32,
@@ -318,12 +346,12 @@ impl App {
             match renderer.render(
                 &self.car_state,
                 &self.car_model,
-                car_world,
-                cam_pos,
-                cam_view,
-                cam_proj,
-                sun_target,
-                sun_pos,
+                car_world_d,
+                cam_pos_d,
+                cam_view_d,
+                cam_proj_d,
+                sun_target_d,
+                sun_pos_d,
                 self.yaw,
                 self.rain_val,
                 self.elapsed,

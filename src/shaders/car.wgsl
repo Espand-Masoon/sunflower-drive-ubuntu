@@ -15,6 +15,7 @@ struct VsOut {
     @location(2) color: vec3<f32>,
     @location(3) panel_pos: vec3<f32>,
     @location(4) @interpolate(flat) mat_id: u32,
+    @location(5) sun_clip: vec4<f32>,
 };
 
 @vertex
@@ -26,14 +27,14 @@ fn vs_main(in: VsIn) -> VsOut {
     out.color = in.color;
     out.panel_pos = in.pos;
     out.mat_id = in.mat_id;
-    out.clip_pos = u.view_proj * wp;
+    out.clip_pos = select(obj.mvp * vec4<f32>(in.pos, 1.0), u.view_proj * wp, u.weather2.y > 0.5);
+    out.sun_clip = obj.sun_mvp * vec4<f32>(in.pos + in.normal * 0.04, 1.0);
     return out;
 }
 
 @vertex
 fn vs_shadow(in: VsIn) -> @builtin(position) vec4<f32> {
-    let wp = obj.model * vec4<f32>(in.pos, 1.0);
-    return u.sun_vp * wp;
+    return obj.sun_mvp * vec4<f32>(in.pos, 1.0);
 }
 
 fn bead(uv: vec2<f32>, seconds: f32) -> f32 {
@@ -50,9 +51,11 @@ fn bead(uv: vec2<f32>, seconds: f32) -> f32 {
 
 fn eval_phong(world_pos: vec3<f32>, n: vec3<f32>, diffuse: vec3<f32>, specular_col: vec3<f32>, shininess: f32, shadow: f32) -> vec3<f32> {
     let sun_dir = normalize(u.sun_dir_int.xyz);
-    let view_dir = normalize(u.camera_pos.xyz - world_pos);
+    let to_cam = u.camera_pos.xyz - world_pos;
+    let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(to_cam), dot(to_cam, to_cam) > 1e-6);
     let ndl = max(dot(n, sun_dir), 0.0);
-    let half_vec = normalize(sun_dir + view_dir);
+    let hv = sun_dir + view_dir;
+    let half_vec = select(n, normalize(hv), dot(hv, hv) > 1e-6);
     let spec_pow = pow(max(dot(n, half_vec), 0.0), shininess) * ((shininess + 8.0) / 25.1327);
     let hemi = 0.5 + 0.5 * n.y;
     let ambient = mix(u.ambient_ground.rgb, u.ambient_sky.rgb, hemi);
@@ -102,13 +105,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         n = normalize((u.inv_view * vec4<f32>(view_n, 0.0)).xyz);
     }
 
-    let shadow = compute_shadow(in.world_pos, n);
+    let shadow = compute_shadow_clip(in.sun_clip);
     var outgoing = eval_phong(in.world_pos, n, in.color, spec, shininess, shadow) + emissive;
 
     if (sheen >= 0.0) {
-        let eye = normalize(u.camera_pos.xyz - in.world_pos);
+        let to_cam = u.camera_pos.xyz - in.world_pos;
+        let eye = select(vec3<f32>(0.0, 0.0, 1.0), normalize(to_cam), dot(to_cam, to_cam) > 1e-6);
         let ray = reflect(-eye, n);
-        let refl = min(textureSampleLevel(env_cube, linear_samp, ray, 0.0).rgb, vec3<f32>(4.0));
+        let refl = clamp(textureSampleLevel(env_cube, linear_samp, ray, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(4.0));
         let fresnel = pow(1.0 - clamp(dot(eye, n), 0.0, 1.0), 4.0);
         let coat = min(0.965, sheen + 0.041 * rain + 0.09 * water);
         outgoing = mix(outgoing, refl, mix(coat, 0.98, fresnel));
@@ -122,7 +126,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_lens(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
-    let shadow = compute_shadow(in.world_pos, n);
+    let shadow = compute_shadow_clip(in.sun_clip);
     let outgoing = eval_phong(in.world_pos, n, in.color, vec3<f32>(1.0), 160.0, shadow);
     return vec4<f32>(apply_fog(outgoing, in.world_pos), 0.30);
 }
@@ -138,6 +142,7 @@ struct PlateOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) sun_clip: vec4<f32>,
 };
 
 @vertex
@@ -147,7 +152,8 @@ fn vs_plate(in: PlateIn) -> PlateOut {
     out.world_pos = wp.xyz;
     out.world_normal = normalize((obj.model * vec4<f32>(in.normal, 0.0)).xyz);
     out.uv = in.uv;
-    out.clip_pos = u.view_proj * wp;
+    out.clip_pos = select(obj.mvp * vec4<f32>(in.pos, 1.0), u.view_proj * wp, u.weather2.y > 0.5);
+    out.sun_clip = obj.sun_mvp * vec4<f32>(in.pos + in.normal * 0.04, 1.0);
     return out;
 }
 
@@ -155,7 +161,7 @@ fn vs_plate(in: PlateIn) -> PlateOut {
 fn fs_plate(in: PlateOut) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
     let tex = textureSample(plate_tex, linear_samp, in.uv).rgb;
-    let shadow = compute_shadow(in.world_pos, n);
+    let shadow = compute_shadow_clip(in.sun_clip);
     let outgoing = eval_phong(in.world_pos, n, tex, vec3<f32>(0.02), 45.0, shadow);
     return vec4<f32>(apply_fog(outgoing, in.world_pos), 1.0);
 }

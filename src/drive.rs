@@ -30,6 +30,9 @@ pub struct CarState {
     pub grass: f64,
     pub cruise: bool,
     pub braking: bool,
+    pub handbrake: bool,
+    pub hb_amount: f64,
+    pub drifting: bool,
     pub flying: bool,
     pub altitude: f64,
 }
@@ -49,6 +52,9 @@ impl Default for CarState {
             grass: 0.0,
             cruise: false,
             braking: false,
+            handbrake: false,
+            hb_amount: 0.0,
+            drifting: false,
             flying: false,
             altitude: 0.0,
         }
@@ -86,6 +92,7 @@ fn step(
     gas: bool,
     brake: bool,
     turn: f64,
+    handbrake: bool,
     obstacles: &[ObstacleBox],
 ) {
     let x = car.x;
@@ -123,8 +130,17 @@ fn step(
     };
     let grip = 10.4 - 3.8 * grass;
     let drag = 0.0065 + grass * 0.016;
+    car.handbrake = handbrake && !air;
+    let hb_target = if car.handbrake {
+        (speed.abs() / 5.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hb_rate = if hb_target > car.hb_amount { 4.5 } else { 8.0 };
+    car.hb_amount += (hb_target - car.hb_amount) * (1.0 - (-hb_rate * dt).exp());
+    let hb = car.hb_amount;
     let stopping = (brake && speed > 0.0) || (gas && speed < 0.0);
-    car.braking = brake && speed > 0.0;
+    car.braking = (brake || car.handbrake) && speed > 0.0;
 
     if stopping || (gas && brake) {
         car.speed -= limit(speed, grip * dt);
@@ -133,7 +149,12 @@ fn step(
     } else if gas || brake {
         let power = if gas { 11.0 - 3.0 * grass } else { -3.8 };
         let drag_k = if brake { 0.11 } else { drag };
-        car.speed += (power - 9.81 * grade - speed * speed.abs() * drag_k) * dt;
+        let hb_scrub = if hb > 0.01 {
+            hb * (2.6 * speed.signum() + 0.22 * car.side.abs() * speed.signum())
+        } else {
+            0.0
+        };
+        car.speed += (power - 9.81 * grade - speed * speed.abs() * drag_k - hb_scrub) * dt;
     } else {
         let sign = if speed > 0.0 {
             1.0
@@ -142,7 +163,8 @@ fn step(
         } else {
             0.0
         };
-        let coast = 1.85 + 1.6 * grass + drag * speed * speed + 9.81 * grade * sign;
+        let hb_coast = 6.5 * hb;
+        let coast = 1.85 + 1.6 * grass + hb_coast + drag * speed * speed + 9.81 * grade * sign;
         car.speed -= limit(speed, coast.max(0.7) * dt);
     }
 
@@ -152,7 +174,8 @@ fn step(
         ((speed - 9.0) / 10.0).clamp(0.0, 1.0)
     };
     let lateral = grip + 5.0 * drift;
-    let lock = 0.51_f64.min((WHEELBASE * (lateral + 12.0 * drift) / (speed * speed + 5.0)).atan());
+    let lock_base = 0.51_f64.min((WHEELBASE * (lateral + 12.0 * drift) / (speed * speed + 5.0)).atan());
+    let lock = lock_base + (0.34 - lock_base) * hb * 0.25;
     let target = if air {
         0.0
     } else if car.cruise {
@@ -160,14 +183,19 @@ fn step(
     } else {
         turn * lock
     };
-    car.steer += (target - car.steer) * (1.0 - (-11.0 * dt).exp());
+    car.steer += (target - car.steer) * (1.0 - (-10.0 * dt).exp());
 
     let yaw = if air {
         turn * 1.05
     } else {
-        car.speed * car.steer.tan() / WHEELBASE
+        let raw_yaw = (car.speed * car.steer.tan() / WHEELBASE) * (1.0 + 0.22 * hb);
+        if hb > 0.05 {
+            limit(raw_yaw, 1.58)
+        } else {
+            raw_yaw
+        }
     };
-    let yaw_rate = if air { 4.0 } else { 14.0 };
+    let yaw_rate = if air { 4.0 } else { 14.0 - 5.5 * hb };
     car.yaw += (yaw - car.yaw) * (1.0 - (-yaw_rate * dt).exp());
 
     let rotation = car.yaw * dt;
@@ -175,12 +203,15 @@ fn step(
     if !air {
         car.side -= car.speed * rotation;
     }
-    let tire = (car.yaw * WHEELBASE * 0.5 - car.side) * (1.0 - (-(21.0 - 10.0 * grass) * dt).exp());
+    let tire_rate = (21.0 - 10.0 * grass) * (1.0 - 0.72 * hb);
+    let tire = (car.yaw * WHEELBASE * 0.5 - car.side) * (1.0 - (-tire_rate * dt).exp());
     if air {
         car.side *= (-4.0 * dt).exp();
     } else {
-        car.side += limit(tire, (lateral + 1.6 * drift * car.side.abs()) * dt);
+        let lat_limit = lateral * (1.0 - 0.50 * hb) + 1.6 * drift * car.side.abs();
+        car.side += limit(tire, lat_limit * dt);
     }
+    car.drifting = !air && ((car.handbrake && speed.abs() > 2.5) || car.side.abs() > 2.2);
 
     let (fx, fs) = car.angle.sin_cos();
     let mut vx = fx * car.speed + fs * car.side;
@@ -222,6 +253,32 @@ fn step(
     car.distance += (car.x - x).hypot(car.s - s);
 }
 
+pub fn drive_with_handbrake(
+    car: &mut CarState,
+    dt: f64,
+    gas: bool,
+    brake: bool,
+    turn: f64,
+    handbrake: bool,
+    obstacles: &[ObstacleBox],
+) {
+    if gas || brake || turn != 0.0 || handbrake {
+        car.cruise = false;
+    }
+    let speed = car.speed;
+    let steps = (dt * 120.0).ceil().max(1.0) as usize;
+    let sub_dt = dt / steps as f64;
+    for _ in 0..steps {
+        step(car, sub_dt, gas, brake, turn, handbrake, obstacles);
+    }
+    car.acceleration = if dt > 0.0 {
+        limit((car.speed - speed) / dt, 15.0)
+    } else {
+        0.0
+    };
+}
+
+#[cfg(test)]
 pub fn drive(
     car: &mut CarState,
     dt: f64,
@@ -230,20 +287,7 @@ pub fn drive(
     turn: f64,
     obstacles: &[ObstacleBox],
 ) {
-    if gas || brake || turn != 0.0 {
-        car.cruise = false;
-    }
-    let speed = car.speed;
-    let steps = (dt * 120.0).ceil().max(1.0) as usize;
-    let sub_dt = dt / steps as f64;
-    for _ in 0..steps {
-        step(car, sub_dt, gas, brake, turn, obstacles);
-    }
-    car.acceleration = if dt > 0.0 {
-        limit((car.speed - speed) / dt, 15.0)
-    } else {
-        0.0
-    };
+    drive_with_handbrake(car, dt, gas, brake, turn, false, obstacles);
 }
 
 #[cfg(test)]
@@ -437,5 +481,42 @@ mod tests {
             drive(&mut glance, 1.0 / 60.0, true, false, 0.0, &long_wall);
         }
         assert!(glance.s < 4.2 && glance.x > 5.0);
+    }
+
+    #[test]
+    fn space_handbrake_initiates_drift_and_recovers() {
+        let mut normal = start();
+        normal.speed = 22.0;
+        let mut handbrake = normal.clone();
+        handbrake.cruise = true;
+
+        for _ in 0..6 {
+            drive_with_handbrake(&mut normal, 1.0 / 60.0, true, false, 1.0, false, &[]);
+            drive_with_handbrake(&mut handbrake, 1.0 / 60.0, true, false, 1.0, true, &[]);
+        }
+        // First 0.1s should initiate smoothly without an abrupt snap
+        assert!((handbrake.angle - normal.angle).abs() < 0.06);
+
+        for _ in 0..42 {
+            drive_with_handbrake(&mut normal, 1.0 / 60.0, true, false, 1.0, false, &[]);
+            drive_with_handbrake(&mut handbrake, 1.0 / 60.0, true, false, 1.0, true, &[]);
+        }
+
+        assert!(!handbrake.cruise);
+        assert!(handbrake.drifting && handbrake.handbrake && handbrake.braking);
+        assert!(handbrake.side.abs() > normal.side.abs() + 1.5);
+        assert!(handbrake.angle > normal.angle + 0.15);
+        assert!(handbrake.speed > 10.0);
+
+        let peak_side = handbrake.side.abs();
+        for _ in 0..60 {
+            drive_with_handbrake(&mut handbrake, 1.0 / 60.0, true, false, 0.0, false, &[]);
+        }
+        assert!(handbrake.side.abs() < peak_side * 0.35);
+        assert!(!handbrake.handbrake);
+        for _ in 0..60 {
+            drive_with_handbrake(&mut handbrake, 1.0 / 60.0, true, false, 0.0, false, &[]);
+        }
+        assert!(handbrake.side.abs() < 0.25);
     }
 }
